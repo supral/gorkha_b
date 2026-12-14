@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url'
 import { pool, getContact, CONTACT_DEFAULTS, getSetting, setSetting, delSetting } from './db.js'
 import { scoped, OVERRIDE_FIELDS } from './stores.js'
 import { getPage, savePage, PAGE_DEFAULTS, PAGE_LABELS } from './pages.js'
+import { getSeo, cleanSeo } from './seo.js'
 import { hashPassword, checkPassword } from './auth.js'
+import { autoBarcode, cleanBarcode } from './barcode.js'
 
 export const CATEGORIES = ['Men', 'Women', 'Bags', 'Accessories']
 export const UPLOAD_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'uploads')
@@ -87,7 +89,9 @@ function parse(body) {
   })).filter((c) => c?.name)
   return {
     v: [name, String(body.type ?? '').trim(), price, cmp, body.image_url || null, body.description || null, buildTags(category, body.tags),
-        images, sizes, JSON.stringify(colors), String(body.washcare ?? '').trim() || null],
+        images, sizes, JSON.stringify(colors), String(body.washcare ?? '').trim() || null,
+        // "Complete the Look": product ids, in display order (empty = automatic suggestions)
+        [...new Set((Array.isArray(body.look_ids) ? body.look_ids : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))]],
   }
 }
 
@@ -119,7 +123,13 @@ const countryBody = (b, partial = false) => {
   if (!name) return { error: 'Name is required' }
   if (!/^[A-Z]{3}$/.test(currency)) return { error: 'Currency must be a 3-letter code (e.g. NPR)' }
   if (!(rate > 0)) return { error: 'Rate must be above 0 (units of this currency per 1 AUD)' }
-  return { code, slug, name, currency, locale: String(b.locale || 'en').trim(), rate, has_store: !!b.has_store, active: b.active !== false }
+  // own website: "www.gorkhaco.com.au" or "https://www.gorkhaco.com.au" → https://www.gorkhaco.com.au ('' = none)
+  let domain = String(b.domain ?? '').trim().toLowerCase().replace(/\/+$/, '')
+  if (domain) {
+    if (!/^https?:\/\//.test(domain)) domain = `https://${domain}`
+    if (!/^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}(:\d+)?$/.test(domain)) return { error: 'Website must look like https://www.gorkhaco.com.au (no path)' }
+  }
+  return { code, slug, name, currency, locale: String(b.locale || 'en').trim(), rate, has_store: !!b.has_store, active: b.active !== false, domain }
 }
 const RESERVED = ['admin', 'api', 'about', 'contact', 'terms', 'privacy', 'returns', 'product', 'category', 'collection', 'wishlist', 'uploads']
 router.get('/countries', h(async (_req, res) => {
@@ -130,9 +140,9 @@ router.post('/countries', requireSuper, h(async (req, res) => {
   if (c.error) return res.status(400).json(c)
   try {
     const { rows } = await pool.query(
-      `INSERT INTO countries (code,slug,name,currency,locale,rate,has_store,active,position)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,(SELECT COALESCE(MAX(position),0)+1 FROM countries)) RETURNING *`,
-      [c.code, c.slug, c.name, c.currency, c.locale, c.rate, c.has_store, c.active])
+      `INSERT INTO countries (code,slug,name,currency,locale,rate,has_store,active,domain,position)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,(SELECT COALESCE(MAX(position),0)+1 FROM countries)) RETURNING *`,
+      [c.code, c.slug, c.name, c.currency, c.locale, c.rate, c.has_store, c.active, c.domain])
     res.status(201).json(rows[0]) // has_store → the storefront is live at /<slug> straight away
   } catch (e) {
     res.status(400).json({ error: e.code === '23505' ? 'That country code or URL path already exists' : e.message })
@@ -143,8 +153,8 @@ router.put('/countries/:code', requireSuper, h(async (req, res) => {
   if (c.error) return res.status(400).json(c)
   try {
     const { rows } = await pool.query(
-      `UPDATE countries SET slug=$2,name=$3,currency=$4,locale=$5,rate=$6,has_store=$7,active=$8 WHERE code=$1 RETURNING *`,
-      [req.params.code, c.slug, c.name, c.currency, c.locale, c.rate, c.has_store, c.active])
+      `UPDATE countries SET slug=$2,name=$3,currency=$4,locale=$5,rate=$6,has_store=$7,active=$8,domain=$9 WHERE code=$1 RETURNING *`,
+      [req.params.code, c.slug, c.name, c.currency, c.locale, c.rate, c.has_store, c.active, c.domain])
     rows[0] ? res.json(rows[0]) : res.status(404).json({ error: 'Not found' })
   } catch (e) {
     res.status(400).json({ error: e.code === '23505' ? 'That URL path is already used' : e.message })
@@ -233,7 +243,7 @@ router.put('/about', h(async (req, res) => {
     text: str('text', 4000),
     button_text: str('button_text', 40),
     button_link: str('button_link', 300),
-    image_url: str('image_url', 500),
+    image_url: str('image_url', 4000),
   }
   await setSetting('about', JSON.stringify(out), storeScope(req))
   res.json(out)
@@ -267,14 +277,14 @@ router.get('/panels', h(async (req, res) => {
 }))
 router.put('/panels', h(async (req, res) => {
   const out = {}
-  for (const k of ['men', 'women']) {
+  for (const k of ['men', 'women', 'accessories', 'bottles', 'bags', 'newsletter', 'c_men', 'c_women', 'c_accessories', 'c_bags', 'c_all']) {
     const x = req.body?.[k] ?? {}
-    const media_url = String(x.media_url ?? '').trim().slice(0, 500)
+    const media_url = String(x.media_url ?? '').trim().slice(0, 4000)
     out[k] = {
       title: String(x.title ?? '').trim().slice(0, 80),
       text: String(x.text ?? '').trim().slice(0, 300),
       media_url,
-      media_type: /\.(mp4|webm)(\?|$)/i.test(media_url) ? 'video' : 'image',
+      media_type: /\.(mp4|webm)(\?|$)/i.test(media_url.split('\n')[0]) ? 'video' : 'image',
     }
   }
   await setSetting('panels', JSON.stringify(out), storeScope(req))
@@ -356,6 +366,27 @@ router.put('/reviews', h(async (req, res) => {
   res.json(list)
 }))
 
+// ---- reviews written by customers on product pages: approve, hide or delete them ----
+router.get('/customer-reviews', h(async (req, res) => {
+  const status = req.query.status === 'approved' ? 'approved' : req.query.status === 'all' ? null : 'pending'
+  const { rows } = await pool.query(
+    `SELECT r.id, r.product_id, p.name AS product_name, r.author, r.email, r.stars, r.body, r.status, r.created_at
+       FROM customer_reviews r LEFT JOIN products p ON p.id = r.product_id
+      WHERE ($1::text IS NULL OR r.status = $1) ORDER BY r.created_at DESC LIMIT 300`,
+    [status],
+  )
+  res.json(rows)
+}))
+router.put('/customer-reviews/:id', h(async (req, res) => {
+  const status = req.body?.status === 'approved' ? 'approved' : 'pending'
+  await pool.query('UPDATE customer_reviews SET status=$1 WHERE id=$2', [status, Number(req.params.id)])
+  res.json({ ok: true })
+}))
+router.delete('/customer-reviews/:id', h(async (req, res) => {
+  await pool.query('DELETE FROM customer_reviews WHERE id=$1', [Number(req.params.id)])
+  res.json({ ok: true })
+}))
+
 // ---- sale pop-up + site-wide discount ----
 router.get('/sale', h(async (req, res) => {
   let sale = {}
@@ -388,6 +419,45 @@ router.put('/sale', h(async (req, res) => {
   }
   await setSetting('sale', JSON.stringify(sale), storeScope(req))
   res.json(sale)
+}))
+
+// ---- SEO settings: titles, descriptions, indexing, analytics, search-console verification ----
+router.get('/seo', h(async (req, res) => res.json(await getSeo(storeScope(req)))))
+router.put('/seo', h(async (req, res) => {
+  const r = cleanSeo(req.body)
+  if (r.error) return res.status(400).json({ error: r.error })
+  await setSetting('seo', JSON.stringify(r.value), storeScope(req))
+  res.json(await getSeo(storeScope(req)))
+}))
+
+// ---- mega-menu (Men / Women / Accessories dropdowns) ----
+router.get('/menu', h(async (req, res) => {
+  let menu = {}
+  try { menu = JSON.parse(await getSetting('menu', storeScope(req))) || {} } catch {}
+  res.json(menu)
+}))
+router.put('/menu', h(async (req, res) => {
+  const b = req.body ?? {}
+  const str = (v, n) => String(v ?? '').trim().slice(0, n)
+  const out = {}
+  for (const key of ['Men', 'Women', 'Accessories']) {
+    const m = b[key]
+    if (!m) continue
+    const columns = (Array.isArray(m.columns) ? m.columns : [])
+      .slice(0, 6)
+      .map((c) => ({
+        title: str(c?.title, 60),
+        links: (Array.isArray(c?.links) ? c.links : [])
+          .slice(0, 20)
+          .map((l) => [str(l?.[0], 80), str(l?.[1], 300)])
+          .filter(([label, path]) => label && path),
+      }))
+      .filter((c) => c.title)
+    if (!columns.length || !columns[0].links.length) return res.status(400).json({ error: `${key}: the first column needs at least one link (the ${key} tab links to it)` })
+    out[key] = { caption: str(m.caption, 80), image_url: str(m.image_url, 4000), columns }
+  }
+  await setSetting('menu', JSON.stringify(out), storeScope(req))
+  res.json(out)
 }))
 
 // ---- homepage "Shop by category" cards ----
@@ -510,12 +580,22 @@ router.post('/products', h(async (req, res) => {
   const { v, error } = parse(req.body)
   if (error) return res.status(400).json({ error })
   const st = storeScope(req)
+  const typed = cleanBarcode(req.body.barcode)
+  if (typed === null) return res.status(400).json({ error: 'The barcode number can only have letters, numbers and dashes (4 to 40 characters)' })
+  if (typed) {
+    const used = (await pool.query('SELECT name FROM products WHERE barcode=$1', [typed])).rows[0]
+    if (used) return res.status(400).json({ error: `The barcode ${typed} is already used by “${used.name}”` })
+  }
   const handle = `${slug(v[0])}-${Date.now().toString(36)}`
   const { rows } = await pool.query(
-    `INSERT INTO products (handle, name, category, price, compare_at_price, image_url, description, tags, images, sizes, colors, washcare, stores)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+    `INSERT INTO products (handle, name, category, price, compare_at_price, image_url, description, tags, images, sizes, colors, washcare, look_ids, stores)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
     [handle, ...v, st ? [st] : []],
   )
+  // the typed barcode, or one made automatically from the id
+  let code = typed || autoBarcode(rows[0].id)
+  await pool.query('UPDATE products SET barcode=$2 WHERE id=$1', [rows[0].id, code]).catch(() => { code = null })
+  rows[0].barcode = code
   await savePrices(rows[0].id, req.body.prices, req.admin)
   await saveStock(rows[0].id, req.body.stock, req.admin)
   res.status(201).json(rows[0])
@@ -528,15 +608,24 @@ router.put('/products/:id', h(async (req, res) => {
   const cur = (await pool.query('SELECT * FROM products WHERE id=$1', [req.params.id])).rows[0]
   if (!cur) return res.status(404).json({ error: 'Not found' })
   const own = !st || (cur.stores.length === 1 && cur.stores[0] === st)
+  const typed = cleanBarcode(req.body.barcode)
+  if (typed === null) return res.status(400).json({ error: 'The barcode number can only have letters, numbers and dashes (4 to 40 characters)' })
+  if (own && typed && typed !== cur.barcode) {
+    const used = (await pool.query('SELECT name FROM products WHERE barcode=$1 AND id<>$2', [typed, cur.id])).rows[0]
+    if (used) return res.status(400).json({ error: `The barcode ${typed} is already used by “${used.name}”` })
+  }
   if (own) {
     await pool.query(
       `UPDATE products SET name=$2, category=$3, price=$4, compare_at_price=$5, image_url=$6, description=$7, tags=$8,
-       images=$9, sizes=$10, colors=$11, washcare=$12 WHERE id=$1`,
+       images=$9, sizes=$10, colors=$11, washcare=$12, look_ids=$13 WHERE id=$1`,
       [req.params.id, ...v],
     )
+    // changed or typed: use it; emptied: go back to the automatic one
+    const next = typed || (req.body.barcode !== undefined ? autoBarcode(cur.id) : cur.barcode || autoBarcode(cur.id))
+    if (next !== cur.barcode) await pool.query('UPDATE products SET barcode=$2 WHERE id=$1', [cur.id, next])
   } else {
-    const [name, category, , , image_url, description, tags, images, sizes, colors, washcare] = v
-    const data = { name, category, image_url, description, tags, images, sizes, colors: JSON.parse(colors), washcare }
+    const [name, category, , , image_url, description, tags, images, sizes, colors, washcare, look_ids] = v
+    const data = { name, category, image_url, description, tags, images, sizes, colors: JSON.parse(colors), washcare, look_ids }
     await pool.query(
       `INSERT INTO product_overrides (product_id, country_code, data) VALUES ($1,$2,$3)
        ON CONFLICT (product_id, country_code) DO UPDATE SET data=$3`, [req.params.id, st, JSON.stringify(data)])
@@ -628,5 +717,115 @@ router.post(
     res.status(201).json({ url: `/uploads/${file}` })
   },
 )
+
+// Paste a Pinterest pin link (pin.it/... or pinterest.com/pin/...): find its video, save it to uploads/, return the local address.
+router.post('/resolve-media', h(async (req, res) => {
+  const link = String(req.body?.url ?? '').trim()
+  let host = ''
+  try { host = new URL(link).hostname } catch {}
+  if (!/(^|\.)(pin\.it|pinterest\.[a-z.]+)$/i.test(host)) return res.status(400).json({ error: 'Only Pinterest links can be fetched' })
+  const get = (u) => fetch(u, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(30000) })
+  const page = await (await get(link)).text()
+  const mp4 = page.match(/https:[^"'\\\s]+?\.mp4[^"'\\\s]*/)?.[0]
+  if (!mp4) return res.status(422).json({ error: 'No video found at that Pinterest link (is it an image pin?)' })
+  const vid = await get(mp4.replace(/\\u002F/g, '/'))
+  if (!vid.ok) return res.status(502).json({ error: 'Could not download the video from Pinterest' })
+  const buf = Buffer.from(await vid.arrayBuffer())
+  if (buf.length > 125 * 1024 * 1024) return res.status(413).json({ error: 'Video is too large' })
+  const file = `${crypto.randomUUID()}.mp4`
+  fs.writeFileSync(path.join(UPLOAD_DIR, file), buf)
+  res.status(201).json({ url: `/uploads/${file}` })
+}))
+
+// ---- POS & billing: sales made at the shop counter ----
+const money2 = (n) => Math.round(Number(n) * 100) / 100
+const PAYMENTS = ['cash', 'card', 'wallet', 'other']
+router.post('/pos/sales', h(async (req, res) => {
+  const b = req.body ?? {}
+  const st = storeScope(req)
+  const lines = (Array.isArray(b.items) ? b.items : [])
+    .map((i) => ({ product_id: Number(i?.product_id), qty: Math.floor(Number(i?.qty)), price: money2(i?.price) }))
+    .filter((i) => Number.isInteger(i.product_id) && i.qty > 0 && i.qty <= 999 && i.price >= 0)
+  if (!lines.length) return res.status(400).json({ error: 'Add at least one product to the bill' })
+  const payment = PAYMENTS.includes(b.payment) ? b.payment : 'cash'
+  const taxRate = Math.min(100, Math.max(0, Number(b.tax_rate) || 0))
+  const db = await pool.connect()
+  try {
+    await db.query('BEGIN')
+    const names = new Map((await db.query('SELECT id, name, barcode FROM products WHERE id = ANY($1)', [lines.map((l) => l.product_id)])).rows.map((r) => [r.id, r]))
+    const items = []
+    for (const l of lines) {
+      const p = names.get(l.product_id)
+      if (!p) throw Object.assign(new Error('A product on the bill no longer exists'), { code: 400 })
+      if (st) {
+        const t = await db.query('SELECT qty FROM product_stock WHERE product_id=$1 AND country_code=$2 FOR UPDATE', [l.product_id, st])
+        if (t.rows.length) {
+          if (t.rows[0].qty < l.qty) throw Object.assign(new Error(`Only ${t.rows[0].qty} of ${p.name} left in stock`), { code: 409 })
+          await db.query('UPDATE product_stock SET qty = qty - $3 WHERE product_id=$1 AND country_code=$2', [l.product_id, st, l.qty])
+        }
+      }
+      items.push({ product_id: l.product_id, name: p.name, barcode: p.barcode || '', qty: l.qty, price: l.price })
+    }
+    const subtotal = money2(items.reduce((n, i) => n + i.price * i.qty, 0))
+    const discount = money2(Math.min(subtotal, Math.max(0, Number(b.discount) || 0)))
+    const total = money2(subtotal - discount)
+    const tax = taxRate ? money2(total - total / (1 + taxRate / 100)) : 0 // prices already include the tax
+    const received = payment === 'cash' ? money2(b.received) : total
+    if (payment === 'cash' && !(received >= total)) throw Object.assign(new Error('The cash received is less than the total'), { code: 400 })
+    const change = payment === 'cash' ? money2(received - total) : 0
+    const cur = st ? (await db.query('SELECT currency FROM countries WHERE code=$1', [st])).rows[0]?.currency : null
+    const { rows } = await db.query(
+      `INSERT INTO pos_sales (store, cashier, customer_name, customer_phone, items, subtotal, discount, tax_rate, tax, total, payment, received, change, currency)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+      [st, req.admin?.username || '', String(b.customer_name ?? '').trim().slice(0, 120), String(b.customer_phone ?? '').trim().slice(0, 40), JSON.stringify(items), subtotal, discount, taxRate, tax, total, payment, received, change, cur || 'AUD'],
+    )
+    await db.query('COMMIT')
+    res.status(201).json(rows[0])
+  } catch (e) {
+    await db.query('ROLLBACK').catch(() => {})
+    res.status(e.code === 400 || e.code === 409 ? e.code : 500).json({ error: e.message })
+  } finally {
+    db.release()
+  }
+}))
+// the shop's own payment QR (its text), used to show a QR with the exact amount at the till
+router.get('/pos/qr', h(async (req, res) => res.json({ payload: (await getSetting('pos_qr', storeScope(req))) || '' })))
+router.put('/pos/qr', h(async (req, res) => {
+  const payload = String(req.body?.payload ?? '').trim().slice(0, 2000)
+  if (payload) await setSetting('pos_qr', payload, storeScope(req))
+  else await delSetting(['pos_qr'], storeScope(req))
+  res.json({ payload })
+}))
+// the shop's sales between two moments (the browser sends the start and end of the chosen day)
+router.get('/pos/sales', h(async (req, res) => {
+  const st = storeScope(req)
+  const from = new Date(String(req.query.from || '')); const to = new Date(String(req.query.to || ''))
+  if (isNaN(from) || isNaN(to)) return res.status(400).json({ error: 'Choose a day' })
+  const { rows } = await pool.query(
+    `SELECT * FROM pos_sales WHERE created_at >= $1 AND created_at < $2 AND ($3 = '' OR store = $3) ORDER BY created_at DESC LIMIT 500`,
+    [from, to, st],
+  )
+  res.json(rows)
+}))
+router.post('/pos/sales/:id/void', h(async (req, res) => {
+  const db = await pool.connect()
+  try {
+    await db.query('BEGIN')
+    const sale = (await db.query('SELECT * FROM pos_sales WHERE id=$1 FOR UPDATE', [Number(req.params.id)])).rows[0]
+    if (!sale) throw Object.assign(new Error('Sale not found'), { code: 404 })
+    if (sale.status !== 'paid') throw Object.assign(new Error('This sale is already cancelled'), { code: 400 })
+    if (sale.store)
+      for (const i of sale.items)
+        await db.query('UPDATE product_stock SET qty = qty + $3 WHERE product_id=$1 AND country_code=$2', [i.product_id, sale.store, i.qty])
+    await db.query("UPDATE pos_sales SET status='void' WHERE id=$1", [sale.id])
+    await db.query('COMMIT')
+    res.json({ ok: true })
+  } catch (e) {
+    await db.query('ROLLBACK').catch(() => {})
+    res.status([400, 404].includes(e.code) ? e.code : 500).json({ error: e.message })
+  } finally {
+    db.release()
+  }
+}))
 
 export default router

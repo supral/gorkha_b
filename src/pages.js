@@ -98,7 +98,7 @@ const contact = {
     { icon: 'mail', label: 'Email us', value: 'info@gorkhafashion.com.au', note: 'Orders, returns and general enquiries', link: 'mailto:info@gorkhafashion.com.au' },
     { icon: 'instagram', label: 'Message us', value: '@gorkhafashionofficial', note: 'DM us on Instagram', link: 'https://www.instagram.com/gorkhafashionofficial' },
   ],
-  form_eyebrow: 'Send a message',
+  form_eyebrow: '',
   form_title: 'Tell us how we can help.',
   form_intro: 'Fill in the form and we\'ll reply by email. For returns, include your order number so we can help faster.',
   topics: ['Order enquiry', 'Returns & exchanges', 'Sizing help', 'Faulty item', 'Wholesale & collaborations', 'Something else'],
@@ -342,8 +342,35 @@ const returns = {
   ],
 }
 
-export const PAGE_DEFAULTS = { terms, privacy, returns, contact, about }
-export const PAGE_LABELS = { about: 'About', contact: 'Contact', terms: 'Terms & Conditions', returns: 'Returns', privacy: 'Privacy Policy' }
+const franchise = {
+  page_title: 'Franchise · Gorkha Fashion',
+  eyebrow: 'Franchise',
+  title: 'Open a Gorkha Fashion store',
+  intro: 'Bring the brand to your city. We are growing through franchise partners who share our love of everyday style.',
+  button_text: 'Enquire now',
+  why_title: 'Why partner with us',
+  why: [
+    { title: 'Established brand', text: 'Sell a label customers already know and ask for, with a proven product range.' },
+    { title: 'Full launch support', text: 'Store design, fit-out guidance, staff training and a launch campaign.' },
+    { title: 'Ongoing supply', text: 'Seasonal collections, replenishment and central buying so your shelves stay fresh.' },
+    { title: 'Online + in-store', text: 'Your store is listed on our website and supported by our marketing.' },
+  ],
+  steps_title: 'How it works',
+  steps: [
+    { title: 'Enquire', text: 'Tell us about yourself and where you want to open.' },
+    { title: 'Discuss', text: 'We call you to talk through the model, investment and territory.' },
+    { title: 'Agree', text: 'Choose your location and sign the franchise agreement.' },
+    { title: 'Open', text: 'We set up, train your team and launch with you.' },
+  ],
+  form_title: 'Franchise enquiry',
+  form_intro: 'Share a few details and our team will get back to you.',
+  budget_placeholder: 'Optional',
+  submit_text: 'Send enquiry',
+  success_message: 'Thank you — we have your enquiry and will be in touch soon.',
+}
+
+export const PAGE_DEFAULTS = { terms, privacy, returns, contact, about, franchise }
+export const PAGE_LABELS = { about: 'About', franchise: 'Franchise', contact: 'Contact', terms: 'Terms & Conditions', returns: 'Returns', privacy: 'Privacy Policy' }
 
 // keep only the keys of the default's shape, with the same types (arrays: every item shaped like the first default item)
 export function clean(v, shape) {

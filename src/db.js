@@ -1,6 +1,7 @@
 import pg from 'pg'
 import 'dotenv/config'
 import { hashPassword } from './auth.js'
+import { autoBarcode } from './barcode.js'
 
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL })
 
@@ -30,7 +31,8 @@ export async function initDb() {
       ADD COLUMN IF NOT EXISTS images TEXT[] NOT NULL DEFAULT '{}',
       ADD COLUMN IF NOT EXISTS sizes TEXT[] NOT NULL DEFAULT '{}',
       ADD COLUMN IF NOT EXISTS colors JSONB NOT NULL DEFAULT '[]',
-      ADD COLUMN IF NOT EXISTS washcare TEXT`)
+      ADD COLUMN IF NOT EXISTS washcare TEXT,
+      ADD COLUMN IF NOT EXISTS look_ids INTEGER[] NOT NULL DEFAULT '{}'`)
 
   await pool.query(`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`)
 
@@ -100,6 +102,51 @@ export async function initDb() {
     )`)
   await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS subscribers_email_key ON subscribers (lower(email))')
 
+  // barcode number per product (typed in when the product is created, or made automatically)
+  await pool.query('ALTER TABLE products ADD COLUMN IF NOT EXISTS barcode TEXT')
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS products_barcode_key ON products (barcode) WHERE barcode IS NOT NULL')
+  for (const { id } of (await pool.query('SELECT id FROM products WHERE barcode IS NULL')).rows)
+    await pool.query('UPDATE products SET barcode=$2 WHERE id=$1 AND barcode IS NULL', [id, autoBarcode(id)]).catch(() => {})
+
+  // sales rung up at the shop counter (Admin → POS & billing)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS pos_sales (
+      id SERIAL PRIMARY KEY,
+      store TEXT NOT NULL DEFAULT '',
+      cashier TEXT,
+      customer_name TEXT,
+      customer_phone TEXT,
+      items JSONB NOT NULL,
+      subtotal NUMERIC(12,2) NOT NULL,
+      discount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      tax_rate NUMERIC(5,2) NOT NULL DEFAULT 0,
+      tax NUMERIC(12,2) NOT NULL DEFAULT 0,
+      total NUMERIC(12,2) NOT NULL,
+      payment TEXT NOT NULL DEFAULT 'cash',
+      received NUMERIC(12,2),
+      change NUMERIC(12,2),
+      currency TEXT NOT NULL DEFAULT 'AUD',
+      status TEXT NOT NULL DEFAULT 'paid',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`)
+
+  // page views per product, used for "Most viewed / purchased"
+  await pool.query('CREATE TABLE IF NOT EXISTS product_views (product_id INTEGER PRIMARY KEY, views INTEGER NOT NULL DEFAULT 0)')
+
+  // reviews written by customers on a product page; shown only once approved in Admin → Product reviews
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS customer_reviews (
+      id SERIAL PRIMARY KEY,
+      product_id INTEGER NOT NULL,
+      author TEXT NOT NULL,
+      email TEXT,
+      stars INTEGER NOT NULL,
+      body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`)
+  await pool.query('CREATE INDEX IF NOT EXISTS customer_reviews_product ON customer_reviews (product_id, status)')
+
   // messages sent from the Contact page form
   await pool.query(`
     CREATE TABLE IF NOT EXISTS contact_messages (
@@ -140,6 +187,8 @@ export async function initDb() {
     for (const [i, c] of seed.entries())
       await pool.query('INSERT INTO countries (code,slug,name,currency,locale,rate,has_store,position) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [...c, i])
   }
+  // optional own website for a store, e.g. https://www.gorkhaco.com.au (empty = served at /<slug> of the main site)
+  await pool.query(`ALTER TABLE countries ADD COLUMN IF NOT EXISTS domain TEXT NOT NULL DEFAULT ''`)
   // a price typed in by hand for one product in one country (overrides the converted price)
   await pool.query(`
     CREATE TABLE IF NOT EXISTS product_prices (

@@ -9,7 +9,7 @@ export async function storeOf(req) {
 }
 
 // fields a store can override on a shared product (prices have their own per-country table)
-export const OVERRIDE_FIELDS = ['name', 'category', 'image_url', 'description', 'tags', 'images', 'sizes', 'colors', 'washcare']
+export const OVERRIDE_FIELDS = ['name', 'category', 'image_url', 'description', 'tags', 'images', 'sizes', 'colors', 'washcare', 'look_ids']
 
 // Products as one store sees them: only the ones sold there, minus the ones it hid, with its own edits applied.
 // admin + no store = everything, untouched.

@@ -3,6 +3,7 @@ import cors from 'cors'
 import { pool, initDb, getContact, getSetting, allSettings } from './db.js'
 import { storeOf, scoped } from './stores.js'
 import { getPage } from './pages.js'
+import { getSeo, robotsTxt, sitemapXml, globalUrl } from './seo.js'
 import adminRouter, { UPLOAD_DIR, PRODUCTS_WITH_PRICES } from './admin.js'
 
 // Public products carry only the quantity of the store being browsed: stock_qty = number, or null when not tracked.
@@ -22,7 +23,25 @@ app.get('/api/health', (_req, res) => res.json({ ok: true, name: 'Gorkha Fashion
 // Storefronts and ship-to countries. has_store → /<slug> is a full store; otherwise only prices change.
 app.get('/api/countries', async (_req, res) => {
   try {
-    res.json((await pool.query('SELECT code, slug, name, currency, locale, rate, has_store FROM countries WHERE active ORDER BY position, code')).rows.map((c) => ({ ...c, rate: Number(c.rate) })))
+    const list = (await pool.query('SELECT code, slug, name, currency, locale, rate, has_store, domain FROM countries WHERE active ORDER BY position, code')).rows
+    // A country without a store of its own is served by the store of the admin it is assigned to
+    // (Admin → Admins: an admin ticked AU, NZ, UK means NZ and UK are served by the AU store).
+    const admins = (await pool.query("SELECT countries FROM admins WHERE role <> 'superadmin' AND cardinality(countries) > 0 ORDER BY id")).rows
+    const stores = new Set(list.filter((c) => c.has_store).map((c) => c.code))
+    const servedBy = (code) => {
+      for (const a of admins) if (a.countries.includes(code)) { const s = a.countries.find((x) => stores.has(x)); if (s) return s }
+      return ''
+    }
+    res.json(list.map((c) => ({ ...c, rate: Number(c.rate), served_by: c.has_store ? '' : servedBy(c.code) })))
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// The main (global) website address, shown as "Global" in the country picker.
+app.get('/api/site', async (req, res) => {
+  try {
+    res.json({ global_url: (await globalUrl()) || '' })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
@@ -140,6 +159,126 @@ app.get('/api/reviews', async (req, res) => {
     let list = []
     try { list = JSON.parse(await getSetting('reviews', await storeOf(req))) } catch {}
     res.json(Array.isArray(list) ? list : [])
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// A scanned barcode (or the /b/<code> address in a label's QR code) -> the product id
+app.get('/api/barcode/:code', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT id FROM products WHERE barcode=$1', [String(req.params.code).trim()])
+    if (!rows[0]) return res.status(404).json({ error: 'Unknown barcode' })
+    res.json({ id: rows[0].id })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ---- "Most viewed / purchased": product ids ranked by units ordered (x5) plus page views ----
+const viewSeen = new Map()
+app.post('/api/products/:id/view', async (req, res) => {
+  try {
+    const id = Number(req.params.id)
+    const k = `${req.ip}:${id}`
+    if (id > 0 && now() - (viewSeen.get(k) || 0) > 1800e3) {
+      viewSeen.set(k, now())
+      await pool.query('INSERT INTO product_views (product_id, views) VALUES ($1,1) ON CONFLICT (product_id) DO UPDATE SET views = product_views.views + 1', [id])
+    }
+    res.json({ ok: true })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+function now() { return Date.now() }
+app.get('/api/best-sellers', async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT p.id, COALESCE(b.sold, 0) AS sold, COALESCE(v.views, 0) AS views
+         FROM products p
+         LEFT JOIN (
+           SELECT (i->>'product_id')::int AS pid, SUM(COALESCE((i->>'qty')::int, 1)) AS sold
+             FROM orders o, jsonb_array_elements(o.items) i
+            WHERE o.status <> 'cancelled' GROUP BY 1
+         ) b ON b.pid = p.id
+         LEFT JOIN product_views v ON v.product_id = p.id
+        ORDER BY (COALESCE(b.sold, 0) * 5 + COALESCE(v.views, 0)) DESC, p.id DESC LIMIT 12`,
+    )
+    res.json(rows.map((r) => ({ id: r.id, sold: Number(r.sold), views: Number(r.views) })))
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// Customer reviews of one product: anyone can write one; it shows after the owner approves it (Admin → Product reviews)
+app.get('/api/products/:id/reviews', async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT author, stars, body AS text, created_at AS date FROM customer_reviews WHERE product_id=$1 AND status='approved' ORDER BY created_at DESC LIMIT 100`,
+      [Number(req.params.id) || 0],
+    )
+    res.json(rows)
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+const revSent = new Map()
+app.post('/api/products/:id/reviews', async (req, res) => {
+  try {
+    const b = req.body ?? {}
+    const id = Number(req.params.id)
+    const author = String(b.author ?? '').trim().slice(0, 80)
+    const email = String(b.email ?? '').trim().slice(0, 200)
+    const text = String(b.text ?? '').trim().slice(0, 1000)
+    const stars = Math.round(Number(b.stars))
+    if (!author) return res.status(400).json({ error: 'Please enter your name' })
+    if (!(stars >= 1 && stars <= 5)) return res.status(400).json({ error: 'Please choose 1 to 5 stars' })
+    if (text.length < 5) return res.status(400).json({ error: 'Please write a few words about the product' })
+    if (email && !/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'Please enter a valid email, or leave it empty' })
+    if (b.website) return res.status(201).json({ ok: true }) // honeypot
+    const { rowCount } = await pool.query('SELECT 1 FROM products WHERE id=$1', [id])
+    if (!rowCount) return res.status(404).json({ error: 'Product not found' })
+    const now = Date.now()
+    const recent = (revSent.get(req.ip) || []).filter((t) => now - t < 3600e3)
+    if (recent.length >= 5) return res.status(429).json({ error: 'Too many reviews, please try again later' })
+    revSent.set(req.ip, [...recent, now])
+    await pool.query('INSERT INTO customer_reviews (product_id, author, email, stars, body) VALUES ($1,$2,$3,$4,$5)', [id, author, email || null, stars, text])
+    res.status(201).json({ ok: true })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ---- SEO: public settings for the page head + robots.txt + sitemap.xml ----
+app.get('/api/seo', async (req, res) => {
+  try {
+    res.json(await getSeo(await storeOf(req)))
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+app.get('/robots.txt', async (req, res) => {
+  try {
+    res.type('text/plain').send(await robotsTxt(req))
+  } catch (e) {
+    res.status(500).send(e.message)
+  }
+})
+app.get('/sitemap.xml', async (req, res) => {
+  try {
+    res.type('application/xml').send(await sitemapXml(req, `${PRODUCTS_WITH_PRICES} ORDER BY p.id`))
+  } catch (e) {
+    res.status(500).send(e.message)
+  }
+})
+
+// Mega-menu content (columns, links, caption, photo) lives in settings.menu, edited from Admin → Menu.
+// Empty = the site falls back to its built-in default menu.
+app.get('/api/menu', async (req, res) => {
+  try {
+    let menu = null
+    try { menu = JSON.parse(await getSetting('menu', await storeOf(req))) } catch {}
+    res.json(menu && typeof menu === 'object' ? menu : {})
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
@@ -280,7 +419,13 @@ app.get('/api/products/:id', async (req, res) => {
     const { rows: base } = await pool.query(`${PRODUCTS_WITH_PRICES} WHERE p.id = $1`, [req.params.id])
     const store = await storeOf(req)
     const rows = withStock(await scoped(base, store), store)
-    rows[0] ? res.json(rows[0]) : res.status(404).json({ error: 'Not found' })
+    if (rows[0]) return res.json(rows[0])
+    // the product exists but is not sold in this country (or is hidden there): show it as out of stock, not as missing
+    if (base[0]) {
+      const { stock, ...p } = base[0]
+      return res.json({ ...p, stock_qty: 0, unavailable: true })
+    }
+    res.status(404).json({ error: 'Not found' })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
@@ -358,6 +503,14 @@ app.post('/api/orders', async (req, res) => {
         return { product_id: p.id, name: p.name, price: Number(p.price), image_url: p.image_url, qty: w.qty, ...(w.options ? { options: w.options } : {}) }
       })
     if (!items.length) return res.status(400).json({ error: 'Those products are no longer available' })
+    // a product that is not sold in this store cannot be ordered there
+    const shop = await storeOf(req)
+    if (shop) {
+      const full = (await pool.query(`${PRODUCTS_WITH_PRICES} WHERE p.id = ANY($1)`, [items.map((i) => i.product_id)])).rows
+      const sold = new Set((await scoped(full, shop)).map((p) => p.id))
+      const bad = items.find((i) => !sold.has(i.product_id))
+      if (bad) return res.status(409).json({ error: `${bad.name} is out of stock in this country` })
+    }
     // an active sale discounts every item; the price saved on the order is the discounted one
     const sale = await getSale(country?.code || '')
     if (sale) for (const i of items) i.price = Math.round(i.price * (100 - sale.discount_percent)) / 100
