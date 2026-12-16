@@ -207,6 +207,8 @@ export async function initDb() {
       PRIMARY KEY (product_id, country_code)
     )`)
   await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS country TEXT, ADD COLUMN IF NOT EXISTS currency TEXT`)
+  // order tracking: courier reference + when the status last changed
+  await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_number TEXT, ADD COLUMN IF NOT EXISTS tracking_url TEXT, ADD COLUMN IF NOT EXISTS status_updated_at TIMESTAMPTZ`)
 
   // staff accounts: 'superadmin' manages countries + admins; 'admin' manages products/orders
   // (countries = the store codes an admin may price/see orders for; empty = all)

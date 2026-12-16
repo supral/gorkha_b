@@ -131,7 +131,7 @@ const countryBody = (b, partial = false) => {
   }
   return { code, slug, name, currency, locale: String(b.locale || 'en').trim(), rate, has_store: !!b.has_store, active: b.active !== false, domain }
 }
-const RESERVED = ['admin', 'api', 'about', 'contact', 'terms', 'privacy', 'returns', 'product', 'category', 'collection', 'wishlist', 'uploads']
+const RESERVED = ['admin', 'api', 'about', 'contact', 'terms', 'privacy', 'returns', 'track', 'product', 'category', 'collection', 'wishlist', 'uploads']
 router.get('/countries', h(async (_req, res) => {
   res.json((await pool.query('SELECT * FROM countries ORDER BY position, code')).rows)
 }))
@@ -684,7 +684,15 @@ router.get('/orders', h(async (req, res) => {
 router.put('/orders/:id/status', h(async (req, res) => {
   const status = String(req.body?.status ?? '')
   if (!ORDER_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status' })
-  const { rows } = await pool.query('UPDATE orders SET status=$2 WHERE id=$1 RETURNING *', [req.params.id, status])
+  const tn = req.body?.tracking_number
+  const tu = req.body?.tracking_url
+  const { rows } = await pool.query(
+    `UPDATE orders SET status=$2, status_updated_at = CASE WHEN status <> $2 THEN now() ELSE status_updated_at END,
+       tracking_number = CASE WHEN $3::text IS NULL THEN tracking_number ELSE NULLIF($3,'') END,
+       tracking_url = CASE WHEN $4::text IS NULL THEN tracking_url ELSE NULLIF($4,'') END
+     WHERE id=$1 RETURNING *`,
+    [req.params.id, status, tn == null ? null : String(tn).trim().slice(0, 100), tu == null ? null : String(tu).trim().slice(0, 500)],
+  )
   rows[0] ? res.json(rows[0]) : res.status(404).json({ error: 'Not found' })
 }))
 

@@ -557,6 +557,23 @@ app.post('/api/orders', async (req, res) => {
   }
 })
 
+// customers track an order with its number + the email used at checkout (both must match)
+app.post('/api/orders/track', async (req, res) => {
+  try {
+    const id = parseInt(String(req.body?.id ?? '').replace(/\D/g, ''), 10)
+    const email = String(req.body?.email ?? '').trim().toLowerCase()
+    if (!Number.isInteger(id) || id < 1 || id > 2147483647 || !email) return res.status(400).json({ error: 'Enter your order number and email' })
+    const { rows } = await pool.query(
+      `SELECT id, status, items, total, currency, created_at, status_updated_at, tracking_number, tracking_url
+       FROM orders WHERE id=$1 AND lower(email)=$2`, [id, email])
+    if (!rows[0]) return res.status(404).json({ error: 'We could not find an order with those details' })
+    const o = rows[0]
+    res.json({ ...o, items: o.items.map((i) => ({ name: i.name, qty: i.qty, options: i.options || '', image_url: i.image_url || '' })) })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
 const PORT = process.env.PORT || 5000
 initDb()
   .then(() => app.listen(PORT, () => console.log(`Gorkha Fashion API on http://localhost:${PORT}`)))
