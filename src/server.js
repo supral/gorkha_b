@@ -199,7 +199,7 @@ app.get('/api/best-sellers', async (req, res) => {
          LEFT JOIN (
            SELECT (i->>'product_id')::int AS pid, SUM(COALESCE((i->>'qty')::int, 1)) AS sold
              FROM orders o, jsonb_array_elements(o.items) i
-            WHERE o.status <> 'cancelled' GROUP BY 1
+            WHERE o.status <> 'refund' GROUP BY 1
          ) b ON b.pid = p.id
          LEFT JOIN product_views v ON v.product_id = p.id
         ORDER BY (COALESCE(b.sold, 0) * 5 + COALESCE(v.views, 0)) DESC, p.id DESC LIMIT 12`,
@@ -279,6 +279,17 @@ app.get('/api/menu', async (req, res) => {
     let menu = null
     try { menu = JSON.parse(await getSetting('menu', await storeOf(req))) } catch {}
     res.json(menu && typeof menu === 'object' ? menu : {})
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// Logos (nav bar, footer, favicon) live in settings.logos, edited from Admin → Logos. Empty = built-in files.
+app.get('/api/logos', async (req, res) => {
+  try {
+    let logos = null
+    try { logos = JSON.parse(await getSetting('logos', await storeOf(req))) } catch {}
+    res.json(logos && typeof logos === 'object' ? logos : {})
   } catch (e) {
     res.status(500).json({ error: e.message })
   }

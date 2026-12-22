@@ -37,11 +37,23 @@ function readToken(t = '') {
 }
 const publicAdmin = (a) => ({ id: a.id, username: a.username, role: a.role, countries: a.countries })
 
+// A store's own admin page (/np/admin) only accepts the admin assigned to that store: not a superadmin, not another
+// store's admin. The page sends the store it was opened from in X-Admin-Site; plain /admin sends nothing.
+async function siteAllows(admin, site) {
+  site = String(site ?? '').trim().toLowerCase()
+  if (!site) return true
+  if (!/^[a-z]{2,5}$/.test(site) || admin.role === 'superadmin' || !admin.countries?.length) return false
+  const { rows } = await pool.query('SELECT code FROM countries WHERE slug=$1 AND has_store', [site])
+  return !!rows[0] && admin.countries.includes(rows[0].code)
+}
+const WRONG_SITE = 'These details do not belong to this store’s admin. Use this store’s own login, or sign in at /admin.'
+
 async function requireAdmin(req, res, next) {
   try {
     const d = readToken((req.headers.authorization || '').replace(/^Bearer /, ''))
     const { rows } = d ? await pool.query('SELECT * FROM admins WHERE id=$1', [d.id]) : { rows: [] }
     if (!rows[0]) return res.status(401).json({ error: 'Unauthorized' })
+    if (!(await siteAllows(rows[0], req.headers['x-admin-site']))) return res.status(401).json({ error: WRONG_SITE })
     req.admin = rows[0]
     next()
   } catch (e) {
@@ -58,6 +70,9 @@ function storeScope(req) {
 const requireSuper = (req, res, next) =>
   req.admin?.role === 'superadmin' ? next() : res.status(403).json({ error: 'Superadmin only' })
 // store codes this admin may price / see orders for; null = all
+// superadmins manage every account; admins manage only Shop staff and Website editor accounts (within their own countries)
+const requireStaffManager = (req, res, next) => (['superadmin', 'admin'].includes(req.admin?.role) ? next() : res.status(403).json({ error: 'Not allowed' }))
+const LIMITED = ['shop', 'content']
 const scopeOf = (a) => (a.role === 'superadmin' || !a.countries?.length ? null : a.countries)
 
 // tags = the chosen category + any extra tags
@@ -103,10 +118,29 @@ router.post('/login', h(async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM admins WHERE lower(username)=lower($1)', [username])
   const a = rows[0]
   if (!a || !checkPassword(String(req.body?.password ?? ''), a.password_hash)) return res.status(401).json({ error: 'Wrong username or password' })
+  if (!(await siteAllows(a, req.headers['x-admin-site']))) return res.status(401).json({ error: WRONG_SITE })
   res.json({ token: makeToken(a.id), categories: CATEGORIES, admin: publicAdmin(a) })
 }))
 
 router.use(requireAdmin)
+
+// Roles: superadmin (everything), admin (everything except countries and staff),
+// shop (products, POS, orders, stock) and content (website pages and look).
+const ROLES = ['superadmin', 'admin', 'shop', 'content']
+const SHARED = ['/session', '/countries', '/upload', '/resolve-media']
+const ROLE_AREAS = {
+  shop: ['/products', '/shop-categories', '/orders', '/carts', '/pos'],
+  content: ['/about', '/pages', '/pages-defaults', '/panels', '/contact', '/reviews', '/customer-reviews', '/menu', '/seo', '/logos', '/settings', '/sale', '/messages', '/subscribers'],
+}
+router.use((req, res, next) => {
+  const role = req.admin?.role
+  const areas = ROLE_AREAS[role]
+  if (!areas) return next() // superadmin / admin
+  const under = (list) => list.some((p) => req.path === p || req.path.startsWith(p + '/'))
+  if (under(SHARED) || under(areas)) return next()
+  if (role === 'content' && req.method === 'GET' && req.path === '/products') return next() // the menu editor lists products
+  res.status(403).json({ error: 'Your account does not have access to this' })
+})
 
 router.get('/session', (req, res) => res.json({ ok: true, categories: CATEGORIES, admin: publicAdmin(req.admin) }))
 
@@ -131,7 +165,7 @@ const countryBody = (b, partial = false) => {
   }
   return { code, slug, name, currency, locale: String(b.locale || 'en').trim(), rate, has_store: !!b.has_store, active: b.active !== false, domain }
 }
-const RESERVED = ['admin', 'api', 'about', 'contact', 'terms', 'privacy', 'returns', 'track', 'product', 'category', 'collection', 'wishlist', 'uploads']
+const RESERVED = ['admin', 'api', 'about', 'contact', 'terms', 'privacy', 'returns', 'track', 'product', 'category', 'collection', 'wishlist', 'cart', 'uploads']
 router.get('/countries', h(async (_req, res) => {
   res.json((await pool.query('SELECT * FROM countries ORDER BY position, code')).rows)
 }))
@@ -168,20 +202,25 @@ router.delete('/countries/:code', requireSuper, h(async (req, res) => {
 }))
 
 // ---- superadmin: staff accounts ----
-const adminBody = (b, needPw) => {
+const adminBody = (b, needPw, me) => {
   const username = String(b.username ?? '').trim()
-  const role = b.role === 'superadmin' ? 'superadmin' : 'admin'
+  const role = ROLES.includes(b.role) ? b.role : 'admin'
   const pw = String(b.password ?? '')
   if (!/^[\w.@-]{3,40}$/.test(username)) return { error: 'Username: 3–40 letters, numbers, . _ - @' }
   if (needPw ? pw.length < 8 : pw && pw.length < 8) return { error: 'Password must be at least 8 characters' }
-  const countries = (Array.isArray(b.countries) ? b.countries : []).map((c) => String(c).toUpperCase())
+  let countries = (Array.isArray(b.countries) ? b.countries : []).map((c) => String(c).toUpperCase())
+  if (me && me.role !== 'superadmin') {
+    if (!LIMITED.includes(role)) return { error: 'You can only create Shop staff or Website editor accounts' }
+    if (me.countries?.length) { countries = countries.filter((c) => me.countries.includes(c)); if (!countries.length) countries = me.countries }
+  }
   return { username, role, pw, countries: role === 'superadmin' ? [] : countries }
 }
-router.get('/admins', requireSuper, h(async (_req, res) => {
-  res.json((await pool.query('SELECT id, username, role, countries, created_at FROM admins ORDER BY id')).rows)
+router.get('/admins', requireStaffManager, h(async (req, res) => {
+  const all = req.admin.role === 'superadmin'
+  res.json((await pool.query(`SELECT id, username, role, countries, created_at FROM admins ${all ? '' : "WHERE role IN ('shop','content')"} ORDER BY id`)).rows)
 }))
-router.post('/admins', requireSuper, h(async (req, res) => {
-  const a = adminBody(req.body, true)
+router.post('/admins', requireStaffManager, h(async (req, res) => {
+  const a = adminBody(req.body, true, req.admin)
   if (a.error) return res.status(400).json(a)
   try {
     const { rows } = await pool.query(
@@ -192,9 +231,10 @@ router.post('/admins', requireSuper, h(async (req, res) => {
     res.status(400).json({ error: e.code === '23505' ? 'That username is taken' : e.message })
   }
 }))
-router.put('/admins/:id', requireSuper, h(async (req, res) => {
-  const a = adminBody(req.body, false)
+router.put('/admins/:id', requireStaffManager, h(async (req, res) => {
+  const a = adminBody(req.body, false, req.admin)
   if (a.error) return res.status(400).json(a)
+  if (req.admin.role !== 'superadmin' && !(await pool.query("SELECT 1 FROM admins WHERE id=$1 AND role IN ('shop','content')", [req.params.id])).rows.length) return res.status(403).json({ error: 'Not allowed' })
   if (Number(req.params.id) === req.admin.id && a.role !== 'superadmin') return res.status(400).json({ error: 'You cannot demote yourself' })
   try {
     const { rows } = await pool.query(
@@ -206,8 +246,9 @@ router.put('/admins/:id', requireSuper, h(async (req, res) => {
     res.status(400).json({ error: e.code === '23505' ? 'That username is taken' : e.message })
   }
 }))
-router.delete('/admins/:id', requireSuper, h(async (req, res) => {
+router.delete('/admins/:id', requireStaffManager, h(async (req, res) => {
   if (Number(req.params.id) === req.admin.id) return res.status(400).json({ error: 'You cannot delete yourself' })
+  if (req.admin.role !== 'superadmin' && !(await pool.query("SELECT 1 FROM admins WHERE id=$1 AND role IN ('shop','content')", [req.params.id])).rows.length) return res.status(403).json({ error: 'Not allowed' })
   await pool.query('DELETE FROM admins WHERE id=$1', [req.params.id])
   res.json({ ok: true })
 }))
@@ -439,23 +480,33 @@ router.get('/menu', h(async (req, res) => {
 router.put('/menu', h(async (req, res) => {
   const b = req.body ?? {}
   const str = (v, n) => String(v ?? '').trim().slice(0, n)
-  const out = {}
-  for (const key of ['Men', 'Women', 'Accessories']) {
-    const m = b[key]
-    if (!m) continue
-    const columns = (Array.isArray(m.columns) ? m.columns : [])
-      .slice(0, 6)
-      .map((c) => ({
-        title: str(c?.title, 60),
-        links: (Array.isArray(c?.links) ? c.links : [])
-          .slice(0, 20)
-          .map((l) => [str(l?.[0], 80), str(l?.[1], 300)])
-          .filter(([label, path]) => label && path),
-      }))
-      .filter((c) => c.title)
-    if (!columns.length || !columns[0].links.length) return res.status(400).json({ error: `${key}: the first column needs at least one link (the ${key} tab links to it)` })
-    out[key] = { caption: str(m.caption, 80), image_url: str(m.image_url, 4000), columns }
+  const raw = Array.isArray(b.items) ? b.items : []
+  if (!raw.length) return res.status(400).json({ error: 'The menu needs at least one item' })
+  const items = []
+  for (const it of raw.slice(0, 12)) {
+    const label = str(it?.label, 40)
+    if (!label) return res.status(400).json({ error: 'Every menu item needs a name' })
+    if (it.panel) {
+      const m = it.panel
+      const columns = (Array.isArray(m.columns) ? m.columns : [])
+        .slice(0, 6)
+        .map((c) => ({
+          title: str(c?.title, 60),
+          links: (Array.isArray(c?.links) ? c.links : [])
+            .slice(0, 20)
+            .map((l) => [str(l?.[0], 80), str(l?.[1], 300)])
+            .filter(([name, path]) => name && path),
+        }))
+        .filter((c) => c.title)
+      if (!columns.length || !columns[0].links.length) return res.status(400).json({ error: `${label}: a dropdown needs a column with at least one link (or turn the dropdown off)` })
+      items.push({ label, href: str(it.href, 300), panel: { caption: str(m.caption, 80), image_url: str(m.image_url, 4000), columns } })
+    } else {
+      const href = str(it.href, 300)
+      if (!href) return res.status(400).json({ error: `${label}: choose where it links to` })
+      items.push({ label, href })
+    }
   }
+  const out = { items }
   await setSetting('menu', JSON.stringify(out), storeScope(req))
   res.json(out)
 }))
@@ -673,7 +724,7 @@ router.get('/carts', h(async (_req, res) => {
   )
 }))
 
-const ORDER_STATUSES = ['new', 'processing', 'shipped', 'completed', 'cancelled']
+const ORDER_STATUSES = ['new', 'dispatched', 'delivered', 'refund', 'exchange']
 router.get('/orders', h(async (req, res) => {
   const st = storeScope(req)
   const { rows } = st
@@ -694,6 +745,20 @@ router.put('/orders/:id/status', h(async (req, res) => {
     [req.params.id, status, tn == null ? null : String(tn).trim().slice(0, 100), tu == null ? null : String(tu).trim().slice(0, 500)],
   )
   rows[0] ? res.json(rows[0]) : res.status(404).json({ error: 'Not found' })
+}))
+
+// ---- logos: nav bar, footer, favicon ----
+router.get('/logos', h(async (req, res) => {
+  let l = {}
+  try { l = JSON.parse(await getSetting('logos', storeScope(req))) || {} } catch {}
+  res.json(l)
+}))
+router.put('/logos', h(async (req, res) => {
+  const b = req.body ?? {}
+  const one = (v) => String(v ?? '').split('\n')[0].trim().slice(0, 1000)
+  const out = { header: one(b.header), footer: one(b.footer), favicon: one(b.favicon), admin: one(b.admin), social: one(b.social) }
+  await setSetting('logos', JSON.stringify(out), storeScope(req))
+  res.json(out)
 }))
 
 // hero background (image or video) shown on the homepage

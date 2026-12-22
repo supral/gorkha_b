@@ -207,6 +207,8 @@ export async function initDb() {
       PRIMARY KEY (product_id, country_code)
     )`)
   await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS country TEXT, ADD COLUMN IF NOT EXISTS currency TEXT`)
+  // order statuses were renamed (new / dispatched / delivered / refund / exchange)
+  await pool.query(`UPDATE orders SET status = CASE status WHEN 'processing' THEN 'new' WHEN 'shipped' THEN 'dispatched' WHEN 'completed' THEN 'delivered' WHEN 'cancelled' THEN 'refund' END WHERE status IN ('processing','shipped','completed','cancelled')`)
   // order tracking: courier reference + when the status last changed
   await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_number TEXT, ADD COLUMN IF NOT EXISTS tracking_url TEXT, ADD COLUMN IF NOT EXISTS status_updated_at TIMESTAMPTZ`)
 
